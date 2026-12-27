@@ -1,1 +1,7 @@
 references/
+/target
+/recordings
+# pixi environments
+.pixi/*
+!.pixi/config.toml
+/.pixi

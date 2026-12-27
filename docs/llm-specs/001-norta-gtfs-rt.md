@@ -1,6 +1,6 @@
 # NORTA GTFS-RT service: spec (draft 1)
 
-Status: draft, with open questions at the end. Modeled on `irvine-connect-realtime-gtfs`.
+Status: draft 2. Decisions from the first round of questions are folded in (section 9). Modeled on `irvine-connect-realtime-gtfs`.
 
 ## 1. Goal
 
@@ -31,18 +31,24 @@ Constraints:
 Single binary with one tokio runtime and two tasks, as in the Irvine example.
 
 ### 3.1 Static GTFS
-- Load `references/GTFS.zip` at startup (path configurable). Optionally reload on a timer from a configurable URL; no URL is known yet (see Q1).
+- At startup, download `https://www.norta.com/RTA/media/GTFS/GTFS.zip` (URL configurable via `--gtfs-url` / `GTFS_URL`). No periodic reload; a restart picks up a new feed. If the download fails, fall back to a local file (`--gtfs-path`, default `references/GTFS.zip`) rather than failing to start.
 - Use `gtfs-structures` for parsing. Ignore the `9999` TEST ROUTE.
+- (The Irvine project does the same: a hardcoded URL fetched once with `reqwest` at startup, with no reload and no local fallback.)
 
 ### 3.2 Poller
-- Split the 35 routes (the 28 bus routes, the 5 streetcar routes and the 2 ferry routes) into batches of at most 10, taken from `routes.txt`.
-- Whether to query per route or per batch depends on Q3. With per-route queries the route is known exactly (35 req/cycle). With batches the route must be inferred.
-- Default interval is 10 s per cycle, configurable. Use exponential backoff on HTTP or parse errors, with a cap.
+- Query **6 batches of at most 10 routes** (`--batches`, default 6) per cycle, spread evenly across the interval. The route for each vehicle is inferred (3.3).
+- The batches are fixed and chosen so that routes whose shapes overlap heavily are in different batches (62/62-O, 114A/114B, 47/48, 31/32, 51/53-O, 52/53-O, ...). Computed from `shapes.txt` overlap, by local search. Proposed partition:
+  - A: 114A, 12, 45, 48, 53-O, 57, 67, 8, 9
+  - B: 114B, 27, 31, 46, 49, 62, 68, 84
+  - C: 103, 202, 32, 4, 47, 52, 61, 66, 80, 86
+  - D: 1, 105, 11, 3, 51, 55, 62-O, 91
+  Better still, the service computes this partition at startup from the downloaded GTFS, so it follows route changes. The list above is the fallback and the test fixture. Any route not in the partition is added to the smallest batch.
+- Default interval is 10 s per cycle, configurable. Outside 04:00–01:00 local, poll more slowly (60 s), as the Irvine service sleeps overnight. This waits on the overnight recording (see 7). Use exponential backoff on HTTP or parse errors, with a cap.
 - Send an honest `User-Agent` with no personal info. Time out each request at 10 s.
 - Treat an all-empty cycle across every batch as "possibly broken". Keep serving the previous data until it ages out (see 3.4).
 
 ### 3.3 Matching, from the raw record to a GTFS-RT entity
-1. **Route:** known from the query when per-route (Q3). Otherwise infer it from `des` against each route's headsigns, and resolve ties using vehicle ID continuity.
+1. **Route:** a batch contains at most 10 routes. Candidates are the batch's routes. Score each by (a) distance from the vehicle to the route's shapes, taking the closest point, (b) `des` matching one of the route's headsigns, and (c) heading agreement with the shape's local direction. Keep the previous assignment per `vid` unless another candidate is clearly better (hysteresis). A vehicle's identity is stable, so a route changes rarely. If no candidate is within 100 m of a shape (detours, deadheads), fall back to the one candidate in the batch whose headsigns match `des`, if exactly one does. Otherwise emit no `route_id`.
 2. **Direction:** normalise `des` and match it against that route's `trip_headsign` values (case-folded, with punctuation and abbreviations normalised, e.g. "St." and "Street"). Known mismatches include "Canal St. Ferry Terminal" and "Canal Street Ferry Terminal". If unmatched, omit `direction_id`.
 3. **Trip (best effort):** among trips on the matched route and direction that are active now (calendar plus `calendar_dates`, in `America/Chicago`), pick the one whose scheduled position (interpolated along `shapes.txt` or the stop sequence) is closest to the vehicle. Use hysteresis and the previous assignment per `vid` to stay stable. If confidence is low, emit no `trip_id`, only `route_id` and `direction_id`. The HMM/MCMF approach in the Irvine project is more than we likely need at first. Start simple, and leave room for a Viterbi step later.
 4. **Timestamp:** there is no upstream timestamp, so use the fetch time. Only update a vehicle's timestamp when its position or `pdist` changes. A vehicle that is unchanged for more than N minutes is dropped from the feed. It is not shown with a fresh timestamp.
@@ -67,7 +73,7 @@ Single binary with one tokio runtime and two tasks, as in the Irvine example.
 | `/health` | JSON: last successful poll, vehicles per route, error counts |
 
 - CORS is enabled and responses are served from an in-memory snapshot, so client load does not affect upstream load.
-- Port defaults to 8080 (`--port`, `SERVER_PORT`). Bind address is configurable and defaults to 0.0.0.0 (see Q6).
+- Port defaults to 8080 (`--port`, `SERVER_PORT`). Bind address is configurable and defaults to 0.0.0.0 .
 - Content-Type is `application/x-protobuf`. `Cache-Control: max-age` is set to a few seconds.
 
 ## 5. Crates
@@ -92,8 +98,19 @@ docs/llm-specs/
 ## 7. Testing
 - Unit tests for the headsign normaliser, batching, and the DTO parsing quirks (string lat/lon, empty array).
 - Fixture-based tests of the full pipeline using captured JSON and `references/GTFS.zip`.
-- Validate output with the MobilityData GTFS-RT validator, if it can be run locally (see Q7).
+- Validate output with the MobilityData GTFS-RT validator, if it can be run locally .
 - A snapshot-logging mode (`--record <dir>`) that writes raw responses to disk, to build replay fixtures and to answer the open questions in section 2.
 
-## 8. Open questions
-See the questions sent in chat. Answers will be folded into this file.
+## 8. Phases
+1. **VehiclePositions** end to end: startup GTFS download, poller, route and direction inference, protobuf endpoint, `/health`, `--record`.
+2. Validate with the MobilityData validator (Java, installed via pixi, which you approved), and tune the route inference on recorded data.
+3. **TripUpdates**, once VehiclePositions look right.
+
+## 9. Decisions so far
+- GTFS downloaded from the NORTA URL at startup. VehiclePositions first, TripUpdates as soon as positions look fine.
+- Four batches with an overlap-minimising partition, plus shape-proximity route inference.
+- Default 10 s cycle. Dropping vehicles from the feed when stale is acceptable.
+- Deployment is just `cargo run`. Validator allowed (Java via pixi). Ferries and streetcars are included. Crate name `norta-gtfs-rt`, port 8080.
+
+## 10. Status (phase 1 implemented)
+VehiclePositions, `/health`, `/vehicles.json` and `--record` work. Unit tests pass. The MobilityData validator is not yet running: it is not on Maven Central or in GitHub releases (see chat).

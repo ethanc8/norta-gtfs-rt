@@ -1,0 +1,16 @@
+[package]
+name = "norta-gtfs-rt"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gtfs-realtime = "0.2.0"
+gtfs-structures = "0.47.0"
+prost = "0.14"
+reqwest = { version = "0.13.1", default-features = false, features = ["rustls", "query"] }
+tokio = { version = "1.49.0", features = ["full"] }
+axum = "0.8"
+tower-http = { version = "0.6.8", features = ["cors"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4", features = ["derive", "env"] }
