@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::feed::{self, Tracked};
 use crate::gtfs::RouteIndex;
 use crate::matcher;
+use crate::schedule::{self, Schedule};
 use crate::upstream::Client;
 use prost::Message;
 use serde::Serialize;
@@ -25,6 +26,8 @@ pub struct BatchHealth {
 #[derive(Default)]
 pub struct Snapshot {
     pub pb: Vec<u8>,
+    pub pb_trip_updates: Vec<u8>,
+    pub with_trip_count: usize,
     pub vehicles_json: String,
     pub vehicle_count: usize,
     pub unrouted_count: usize,
@@ -54,7 +57,7 @@ struct Seen {
     last_change: Instant,
 }
 
-pub async fn run(cfg: Config, idx: Arc<RouteIndex>, batches: Vec<Vec<String>>, shared: Arc<Shared>) {
+pub async fn run(cfg: Config, idx: Arc<RouteIndex>, sched: Arc<Schedule>, batches: Vec<Vec<String>>, shared: Arc<Shared>) {
     let client = match Client::new(cfg.upstream_url.clone()) {
         Ok(c) => c,
         Err(e) => {
@@ -67,6 +70,7 @@ pub async fn run(cfg: Config, idx: Arc<RouteIndex>, batches: Vec<Vec<String>>, s
             eprintln!("cannot create record dir: {e}");
         }
     }
+    let tz = jiff::tz::TimeZone::get("America/Chicago").expect("tz");
     let interval = Duration::from_secs(cfg.interval_secs.max(1));
     let expire = (interval * 3).max(Duration::from_secs(45));
     let unchanged_timeout = Duration::from_secs(cfg.unchanged_timeout_secs);
@@ -89,20 +93,56 @@ pub async fn run(cfg: Config, idx: Arc<RouteIndex>, batches: Vec<Vec<String>>, s
                             eprintln!("record failed: {e}");
                         }
                     }
-                    for v in &list {
+                    // 1. route/direction + candidate trips for each vehicle in this batch
+                    struct Pending<'a> {
+                        v: &'a crate::upstream::RawVehicle,
+                        assign: Option<matcher::Assignment>,
+                        cands: Vec<crate::schedule::TripMatch>,
+                        changed: bool,
+                    }
+                    let local = schedule::local_now(&tz);
+                    let mut pend: Vec<Pending> = list
+                        .iter()
+                        .map(|v| {
+                            let prev = vehicles.get(&v.vid);
+                            let assign = matcher::infer(&idx, routes, v, prev.and_then(|s| s.t.assign.as_ref()), cfg.max_shape_dist_m);
+                            let changed = prev.is_none_or(|s| {
+                                (s.t.raw.lat, s.t.raw.lon, s.t.raw.pdist, s.t.raw.hdg) != (v.lat, v.lon, v.pdist, v.hdg)
+                            });
+                            let cands = assign
+                                .as_ref()
+                                .map(|a| sched.candidates(&a.route_id, a.direction_id, v.pdist, local, prev.and_then(|s| s.t.trip.as_ref())))
+                                .unwrap_or_default();
+                            Pending { v, assign, cands, changed }
+                        })
+                        .collect();
+                    // 2. one vehicle per trip: most confident vehicles choose first
+                    let in_batch: std::collections::HashSet<&str> = list.iter().map(|v| v.vid.as_str()).collect();
+                    let mut taken: std::collections::HashSet<(String, String)> = vehicles
+                        .iter()
+                        .filter(|(k, _)| !in_batch.contains(k.as_str()))
+                        .filter_map(|(_, s)| s.t.trip.as_ref().map(|m| (m.trip_id.clone(), m.start_date.clone())))
+                        .collect();
+                    let mut order: Vec<usize> = (0..pend.len()).collect();
+                    order.sort_by_key(|&i| pend[i].cands.first().map_or(i32::MAX, |c| c.delay.abs()));
+                    let mut chosen: Vec<Option<crate::schedule::TripMatch>> = vec![None; pend.len()];
+                    for i in order {
+                        if let Some(c) = pend[i].cands.iter().find(|c| !taken.contains(&(c.trip_id.clone(), c.start_date.clone()))) {
+                            taken.insert((c.trip_id.clone(), c.start_date.clone()));
+                            chosen[i] = Some(c.clone());
+                        }
+                    }
+                    for (p, trip) in pend.drain(..).zip(chosen) {
+                        let v = p.v;
                         let prev = vehicles.get(&v.vid);
-                        let assign = matcher::infer(&idx, routes, v, prev.and_then(|s| s.t.assign.as_ref()), cfg.max_shape_dist_m);
-                        let changed = prev.is_none_or(|s| {
-                            (s.t.raw.lat, s.t.raw.lon, s.t.raw.pdist, s.t.raw.hdg) != (v.lat, v.lon, v.pdist, v.hdg)
-                        });
-                        let (last_change, ts) = if changed {
+                        let (last_change, ts) = if p.changed {
                             (now, unix)
                         } else {
                             let s = prev.unwrap();
                             (s.last_change, s.t.ts)
                         };
                         vehicles.insert(v.vid.clone(), Seen {
-                            t: Tracked { raw: v.clone(), assign, batch: i, ts },
+                            t: Tracked { raw: v.clone(), assign: p.assign, trip, batch: i, ts },
                             last_seen: now,
                             last_change,
                         });
@@ -141,6 +181,8 @@ fn publish(vehicles: &HashMap<String, Seen>, shared: &Shared) {
     let json = serde_json::to_string(&feed::debug_vehicles(vehicles.values().map(|s| &s.t))).unwrap_or_else(|_| "[]".into());
     let snap = Snapshot {
         pb: msg.encode_to_vec(),
+        pb_trip_updates: feed::build_trip_updates(vehicles.values().map(|s| &s.t), now).encode_to_vec(),
+        with_trip_count: vehicles.values().filter(|s| s.t.trip.is_some()).count(),
         vehicles_json: json,
         vehicle_count: vehicles.len(),
         unrouted_count: vehicles.values().filter(|s| s.t.assign.is_none()).count(),

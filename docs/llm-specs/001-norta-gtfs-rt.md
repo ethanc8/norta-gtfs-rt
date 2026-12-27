@@ -112,5 +112,8 @@ docs/llm-specs/
 - Default 10 s cycle. Dropping vehicles from the feed when stale is acceptable.
 - Deployment is just `cargo run`. Validator allowed (Java via pixi). Ferries and streetcars are included. Crate name `norta-gtfs-rt`, port 8080.
 
-## 10. Status (phase 1 implemented)
-VehiclePositions, `/health`, `/vehicles.json` and `--record` work. Unit tests pass. The MobilityData validator is not yet running: it is not on Maven Central or in GitHub releases (see chat).
+## 10. Status (phases 1 and 3 implemented)
+- `pdist` is the distance along the trip's pattern in **feet**: `pdist * 0.3048` is approximately `shape_dist_traveled` (meters) in the static GTFS. This gives a position along every candidate trip without geometry or loop ambiguity.
+- Trip matching (`src/schedule.rs`): for the inferred route and direction, take every trip whose service runs today (or yesterday, for times past 24:00), interpolate the scheduled time at the vehicle's `pdist`, and pick the trip with the smallest schedule offset (limit 30 min), with a 5 min hysteresis for the previous match. A greedy pass per batch then ensures at most one vehicle per trip, with the most confident vehicle choosing first.
+- TripUpdate: each matched vehicle gets all remaining stops, with its current delay applied to all of them (no decay yet). A negative delay at the first stop is clamped to 0.
+- Validation with the MobilityData batch validator (`validators/*.jar`, run with `pixi run java -jar ... -gtfs references/GTFS.zip -gtfsRealtimePath <dir>`): the trip-updates feed gave no errors or warnings over 20 snapshots. The vehicle-positions feed gave only E029 (vehicle more than 200 m from its trip shape, 2 vehicles that are detouring) and W006 (a vehicle with no trip match).

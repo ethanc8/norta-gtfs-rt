@@ -4,6 +4,7 @@ mod feed;
 mod gtfs;
 mod matcher;
 mod poller;
+mod schedule;
 mod upstream;
 
 use clap::Parser;
@@ -20,6 +21,8 @@ async fn main() {
         }
     };
     let idx = Arc::new(gtfs::RouteIndex::build(&g));
+    let sched = Arc::new(schedule::Schedule::build(&g));
+    eprintln!("Indexed {} schedulable trips", sched.trips.len());
     drop(g);
     let batches = idx.partition(cfg.batches);
     eprintln!("Loaded {} routes; polling in {} batches:", idx.routes.len(), batches.len());
@@ -27,7 +30,7 @@ async fn main() {
         eprintln!("  batch {i}: {}", b.join(", "));
     }
     let shared = Arc::new(poller::Shared::new(&batches));
-    tokio::spawn(poller::run(cfg.clone(), idx, batches, shared.clone()));
+    tokio::spawn(poller::run(cfg.clone(), idx, sched, batches, shared.clone()));
     if let Err(e) = api::serve(&cfg, shared).await {
         eprintln!("server error: {e}");
         std::process::exit(1);
